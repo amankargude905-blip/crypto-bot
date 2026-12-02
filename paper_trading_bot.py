@@ -249,18 +249,40 @@ def send_telegram_safe(message):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
     try:
-        requests.post(url, json=payload, timeout=5)
+        r = requests.post(url, json=payload, timeout=8)
+        if r.status_code != 200:
+            print(f"[TELEGRAM SEND ERROR] HTTP {r.status_code}: {r.text[:150]} - retrying as plain text")
+            payload.pop("parse_mode", None)       # Markdown parse errors must never swallow an alert
+            r2 = requests.post(url, json=payload, timeout=8)
+            if r2.status_code != 200:
+                print(f"[TELEGRAM SEND ERROR] plain retry HTTP {r2.status_code}: {r2.text[:150]}")
     except Exception as e:
         print(f"Telegram Exception Caught: {e}")
 
 
 def check_telegram_updates():
-    """Polls Telegram for /start command directly via API"""
+    """Polls Telegram (getUpdates) for /start and /status. Every failure is logged, and the first
+    failure is also sent to the chat, so a dead command listener can never go unnoticed again."""
     if not TELEGRAM_BOT_TOKEN:
+        print("[TELEGRAM] No TELEGRAM_BOT_TOKEN set - command listener disabled.")
         return
 
+    base = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+
+    # A webhook (e.g. set earlier from a Google Apps Script) blocks getUpdates with HTTP 409 -> remove it.
+    try:
+        wh = requests.get(f"{base}/getWebhookInfo", timeout=10).json().get("result", {})
+        print(f"[TELEGRAM] webhook info: url={wh.get('url') or '(none)'} pending={wh.get('pending_update_count')}")
+        if wh.get("url"):
+            dr = requests.get(f"{base}/deleteWebhook", timeout=10)
+            print(f"[TELEGRAM] webhook removed: {dr.text[:100]}")
+            send_telegram_safe("ℹ️ An old Telegram webhook was blocking commands - removed it. /status should work now.")
+    except Exception as e:
+        print(f"[TELEGRAM] webhook check failed: {e}")
+
     offset = None
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    last_err_report = 0.0
+    print("[TELEGRAM] Command listener started.")
 
     while True:
         try:
@@ -268,17 +290,18 @@ def check_telegram_updates():
             if offset:
                 params["offset"] = offset
 
-            res = requests.get(url, params=params, timeout=15)
+            res = requests.get(f"{base}/getUpdates", params=params, timeout=20)
             if res.status_code == 200:
-                data = res.json()
-                for result in data.get("result", []):
+                for result in res.json().get("result", []):
                     offset = result["update_id"] + 1
-                    message = result.get("message", {})
-                    text = message.get("text", "")
+                    message = result.get("message") or result.get("edited_message") or {}
+                    text = (message.get("text") or "").strip()
+                    cmd = text.split()[0].split("@")[0].lower() if text else ""
+                    print(f"[TELEGRAM] got message: {text!r}")
 
-                    if text == "/status":
+                    if cmd == "/status":
                         send_telegram_safe(build_status_message())
-                    elif text == "/start":
+                    elif cmd == "/start":
                         pos_info = current_position['side'] if current_position else 'None'
                         send_telegram_safe(
                             "👋 *Aman's BTC Live Trading Bot Connected!*\n\n"
@@ -288,8 +311,14 @@ def check_telegram_updates():
                             f"💰 *Testing Balance:* ${ACCOUNT_BALANCE:.2f}\n"
                             f"⚡ *Min Quantity:* {MIN_QTY} BTC"
                         )
+            else:
+                print(f"[TELEGRAM ERROR] getUpdates HTTP {res.status_code}: {res.text[:200]}")
+                if time.time() - last_err_report > 1800:
+                    last_err_report = time.time()
+                    send_telegram_safe(f"🚨 Command listener error: HTTP {res.status_code} - {res.text[:150]}")
+                time.sleep(15)
         except Exception as e:
-            print(f"Telegram Listener Error: {e}")
+            print(f"[TELEGRAM ERROR] Listener exception: {e}")
         time.sleep(3)
 
 
