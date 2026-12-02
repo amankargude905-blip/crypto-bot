@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import hmac
 import hashlib
@@ -304,57 +305,94 @@ def log_to_sheet(data):
 HTF_CACHE_SECONDS = 60  # d/w/m candles only change slowly - no need to refetch every loop
 _htf_cache = {"ts": 0.0, "d": None, "w": None, "m": None}
 
-# Primary = Binance USD-M Futures. Fallback = Binance spot mirror (futures API is geo-blocked
-# (HTTP 451) from some cloud regions, e.g. US-based Render servers).
+# Data sources, tried in order. Binance IP-bans shared cloud IPs (HTTP 418/429/451), so every source
+# has a "blocked_until" timer: once a source refuses us we STOP calling it until the ban expires
+# (retrying while banned makes Binance extend the ban).
 DATA_SOURCES = [
-    ("FUTURES", "https://fapi.binance.com/fapi/v1/klines"),
-    ("SPOT-FALLBACK", "https://data-api.binance.vision/api/v3/klines"),
+    {"name": "OKX-SWAP", "kind": "okx", "url": "https://www.okx.com/api/v5/market/candles", "blocked_until": 0.0},
+    {"name": "BINANCE-FUTURES", "kind": "binance", "url": "https://fapi.binance.com/fapi/v1/klines", "blocked_until": 0.0},
 ]
+_OKX_BARS = {"5m": "5m", "1d": "1Dutc", "1w": "1Wutc", "1M": "1Mutc"}   # UTC-aligned, same as Binance
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 data_feed = {"source": None, "last_ok": 0.0, "last_err": "", "alerted_at": 0.0}
 
 
-def _get_klines(interval, limit):
-    """Try each data source in order; return (json, source_name) or (None, None). Logs every failure."""
-    for name, url in DATA_SOURCES:
-        try:
-            r = requests.get(url, params={"symbol": "BTCUSDT", "interval": interval, "limit": limit},
+def _block_source(src, status, body):
+    """Back off after a refusal. Honours Binance's 'banned until <ms>' timestamp when present."""
+    m = re.search(r"banned until (\d+)", body or "")
+    if m:
+        wait_until = int(m.group(1)) / 1000.0
+    elif status in (418, 429):
+        wait_until = time.time() + 120
+    else:
+        wait_until = time.time() + 30
+    src["blocked_until"] = max(src["blocked_until"], wait_until)
+    mins = max(0, (src["blocked_until"] - time.time())) / 60
+    data_feed["last_err"] = f"{src['name']} HTTP {status}, paused {mins:.0f} min: {(body or '')[:80]}"
+    print(f"[DATA ERROR] {data_feed['last_err']}")
+
+
+def _fetch_rows(src, interval, limit):
+    """Returns ascending rows [ts, open, high, low, close, ...] or None."""
+    try:
+        if src["kind"] == "okx":
+            r = requests.get(src["url"], params={"instId": "BTC-USDT-SWAP", "bar": _OKX_BARS[interval], "limit": limit},
                              headers=_HEADERS, timeout=6)
-            if r.status_code == 200:
-                return r.json(), name
-            data_feed["last_err"] = f"{name} HTTP {r.status_code}: {r.text[:120]}"
-            print(f"[DATA ERROR] {data_feed['last_err']}")
-        except Exception as e:
-            data_feed["last_err"] = f"{name} exception: {e}"
-            print(f"[DATA ERROR] {data_feed['last_err']}")
-    return None, None
+            if r.status_code != 200:
+                _block_source(src, r.status_code, r.text); return None
+            j = r.json()
+            if j.get("code") != "0" or not j.get("data"):
+                _block_source(src, f"api-code {j.get('code')}", j.get("msg", "")); return None
+            return [[int(x[0]), x[1], x[2], x[3], x[4]] for x in reversed(j["data"])]   # OKX is newest-first
+        r = requests.get(src["url"], params={"symbol": "BTCUSDT", "interval": interval, "limit": limit},
+                         headers=_HEADERS, timeout=6)
+        if r.status_code != 200:
+            _block_source(src, r.status_code, r.text); return None
+        return r.json()
+    except Exception as e:
+        src["blocked_until"] = time.time() + 30
+        data_feed["last_err"] = f"{src['name']} exception: {e}"
+        print(f"[DATA ERROR] {data_feed['last_err']}")
+        return None
+
+
+def _note_source(name):
+    if data_feed["source"] != name:
+        print(f"[DATA] Using source: {name}")
+        if data_feed["source"] is not None:
+            send_telegram_safe(f"ℹ️ Data source switched to *{name}*")
+    data_feed["source"] = name
 
 
 def fetch_price_only():
     """Cheap, frequent call - just the latest 5m candle close price."""
-    data, src = _get_klines("5m", 1)
-    if data:
-        if data_feed["source"] != src:
-            print(f"[DATA] Using source: {src}")
-            if src != "FUTURES" or data_feed["source"] not in (None, "FUTURES"):
-                send_telegram_safe(f"ℹ️ Data source: *{src}*")
-        data_feed["source"] = src
-        data_feed["last_ok"] = time.time()
-        return float(data[0][4]), data[0][0]
+    for src in DATA_SOURCES:
+        if time.time() < src["blocked_until"]:
+            continue
+        rows = _fetch_rows(src, "5m", 1)
+        if rows:
+            _note_source(src["name"])
+            data_feed["last_ok"] = time.time()
+            return float(rows[-1][4]), rows[-1][0]
     return None, None
 
 
 def fetch_htf_klines():
-    """Daily/Weekly/Monthly candles - cached, refreshed only every HTF_CACHE_SECONDS."""
+    """Daily/Weekly/Monthly candles - cached, refreshed only every HTF_CACHE_SECONDS.
+    All three come from ONE source so the candles stay consistent with each other."""
     now = time.time()
     if _htf_cache["d"] is not None and (now - _htf_cache["ts"]) < HTF_CACHE_SECONDS:
         return _htf_cache["d"], _htf_cache["w"], _htf_cache["m"]
 
-    d, _ = _get_klines("1d", 5)
-    w, _ = _get_klines("1w", 3)
-    m, _ = _get_klines("1M", 3)
-    if d and w and m:
-        _htf_cache.update({"d": d, "w": w, "m": m, "ts": now})
+    for src in DATA_SOURCES:
+        if now < src["blocked_until"]:
+            continue
+        d = _fetch_rows(src, "1d", 5)
+        w = _fetch_rows(src, "1w", 3) if d else None
+        m = _fetch_rows(src, "1M", 3) if w else None
+        if d and w and m:
+            _htf_cache.update({"d": d, "w": w, "m": m, "ts": now})
+            break
     return _htf_cache["d"], _htf_cache["w"], _htf_cache["m"]
 
 
