@@ -275,7 +275,9 @@ def check_telegram_updates():
                     message = result.get("message", {})
                     text = message.get("text", "")
 
-                    if text == "/start":
+                    if text == "/status":
+                        send_telegram_safe(build_status_message())
+                    elif text == "/start":
                         pos_info = current_position['side'] if current_position else 'None'
                         send_telegram_safe(
                             "👋 *Aman's BTC Live Trading Bot Connected!*\n\n"
@@ -302,46 +304,68 @@ def log_to_sheet(data):
 HTF_CACHE_SECONDS = 60  # d/w/m candles only change slowly - no need to refetch every loop
 _htf_cache = {"ts": 0.0, "d": None, "w": None, "m": None}
 
-FUTURES_BASE = "https://fapi.binance.com"
+# Primary = Binance USD-M Futures. Fallback = Binance spot mirror (futures API is geo-blocked
+# (HTTP 451) from some cloud regions, e.g. US-based Render servers).
+DATA_SOURCES = [
+    ("FUTURES", "https://fapi.binance.com/fapi/v1/klines"),
+    ("SPOT-FALLBACK", "https://data-api.binance.vision/api/v3/klines"),
+]
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+data_feed = {"source": None, "last_ok": 0.0, "last_err": "", "alerted_at": 0.0}
+
+
+def _get_klines(interval, limit):
+    """Try each data source in order; return (json, source_name) or (None, None). Logs every failure."""
+    for name, url in DATA_SOURCES:
+        try:
+            r = requests.get(url, params={"symbol": "BTCUSDT", "interval": interval, "limit": limit},
+                             headers=_HEADERS, timeout=6)
+            if r.status_code == 200:
+                return r.json(), name
+            data_feed["last_err"] = f"{name} HTTP {r.status_code}: {r.text[:120]}"
+            print(f"[DATA ERROR] {data_feed['last_err']}")
+        except Exception as e:
+            data_feed["last_err"] = f"{name} exception: {e}"
+            print(f"[DATA ERROR] {data_feed['last_err']}")
+    return None, None
 
 
 def fetch_price_only():
     """Cheap, frequent call - just the latest 5m candle close price."""
-    try:
-        r = requests.get(
-            f"{FUTURES_BASE}/fapi/v1/klines?symbol=BTCUSDT&interval=5m&limit=1",
-            headers=_HEADERS, timeout=5
-        )
-        if r.status_code == 200:
-            data = r.json()
-            return float(data[0][4]), data[0][0]
-    except Exception as e:
-        print(f"Price Fetch Fail: {e}")
+    data, src = _get_klines("5m", 1)
+    if data:
+        if data_feed["source"] != src:
+            print(f"[DATA] Using source: {src}")
+            if src != "FUTURES" or data_feed["source"] not in (None, "FUTURES"):
+                send_telegram_safe(f"ℹ️ Data source: *{src}*")
+        data_feed["source"] = src
+        data_feed["last_ok"] = time.time()
+        return float(data[0][4]), data[0][0]
     return None, None
 
 
 def fetch_htf_klines():
-    """Daily/Weekly/Monthly candles - cached, refreshed only every HTF_CACHE_SECONDS
-    to avoid hammering the rate limit with data that barely changes."""
+    """Daily/Weekly/Monthly candles - cached, refreshed only every HTF_CACHE_SECONDS."""
     now = time.time()
     if _htf_cache["d"] is not None and (now - _htf_cache["ts"]) < HTF_CACHE_SECONDS:
         return _htf_cache["d"], _htf_cache["w"], _htf_cache["m"]
 
-    try:
-        d_res = requests.get(f"{FUTURES_BASE}/fapi/v1/klines?symbol=BTCUSDT&interval=1d&limit=5", headers=_HEADERS, timeout=5)
-        w_res = requests.get(f"{FUTURES_BASE}/fapi/v1/klines?symbol=BTCUSDT&interval=1w&limit=3", headers=_HEADERS, timeout=5)
-        m_res = requests.get(f"{FUTURES_BASE}/fapi/v1/klines?symbol=BTCUSDT&interval=1M&limit=3", headers=_HEADERS, timeout=5)
-
-        if d_res.status_code == 200 and w_res.status_code == 200 and m_res.status_code == 200:
-            _htf_cache["d"] = d_res.json()
-            _htf_cache["w"] = w_res.json()
-            _htf_cache["m"] = m_res.json()
-            _htf_cache["ts"] = now
-    except Exception as e:
-        print(f"HTF Fetch Fail: {e}")
-
+    d, _ = _get_klines("1d", 5)
+    w, _ = _get_klines("1w", 3)
+    m, _ = _get_klines("1M", 3)
+    if d and w and m:
+        _htf_cache.update({"d": d, "w": w, "m": m, "ts": now})
     return _htf_cache["d"], _htf_cache["w"], _htf_cache["m"]
+
+
+def data_watchdog():
+    """If no price data arrives for 5+ minutes, tell the user on Telegram (repeat at most hourly)."""
+    now = time.time()
+    if data_feed["last_ok"] == 0.0:
+        data_feed["last_ok"] = now   # grace period from startup
+    if now - data_feed["last_ok"] > 300 and now - data_feed["alerted_at"] > 3600:
+        send_telegram_safe(f"🚨 *No market data for 5+ min!* Bot cannot trade.\nLast error: {data_feed['last_err'] or 'unknown'}")
+        data_feed["alerted_at"] = now
 
 
 def fetch_btc_data():
@@ -362,6 +386,50 @@ def calculate_position_qty():
     Quantity is floored at the exchange's MIN_QTY."""
     risk_usd = ACCOUNT_BALANCE * (RISK_PERCENT / 100.0)
     return max(MIN_QTY, risk_usd / SL_POINTS)
+
+
+status_info = {"price": None, "setup": None, "ref": None, "buy_lvl": None, "sell_lvl": None}
+
+
+def compute_trigger_levels(setup, ref):
+    """Zone 1 breakout levels per setup type (same numbers the entry logic uses)."""
+    if setup == "2_DOJI":
+        return ref + 200, ref - 200
+    if setup in ("WEEKLY_DOJI", "MONTHLY_DOJI"):
+        return ref + 500, ref - 500
+    if setup and "STRONG_BULL" in setup:
+        return ref + 500, None
+    if setup and "STRONG_BEAR" in setup:
+        return None, ref - 500
+    if setup == "DICY_GREEN_MONTHLY":
+        return None, ref - 500
+    if setup == "DICY_RED_MONTHLY":
+        return ref + 500, None
+    return None, None
+
+
+def build_status_message():
+    price = status_info["price"]
+    lines = [f"📡 *Bot Status ({MODE_TAG})*", ""]
+    lines.append(f"💵 *Price:* ${price:.2f}" if price else f"💵 *Price:* waiting for data ({data_feed['last_err'] or 'no error yet'})")
+    lines.append(f"🌐 *Data source:* {data_feed['source'] or 'none yet'}")
+    setup = status_info["setup"]
+    lines.append(f"🔍 *Setup:* {setup.replace('_', ' ') if setup else 'None (no entry possible)'}")
+    if status_info["ref"] is not None:
+        lines.append(f"📌 *Locked Ref:* ${status_info['ref']:.2f}")
+    b, sl_ = status_info["buy_lvl"], status_info["sell_lvl"]
+    if price and b is not None:
+        lines.append(f"🟢 *Buy above:* ${b:.2f} ({b - price:+.0f} pts away)")
+    if price and sl_ is not None:
+        lines.append(f"🔴 *Sell below:* ${sl_:.2f} ({sl_ - price:+.0f} pts away)")
+    lines.append(f"🧭 *Zone:* {base_current_zone} | *SL in zone:* {base_zone_sl_count}/{MAX_SL_PER_ZONE} | *Finished:* {event_finished}")
+    if current_position:
+        cp = current_position
+        lines.append(f"📍 *Position:* {cp['side']} @ ${cp['entry_price']:.2f} | SL ${cp['sl_price']:.2f} | TP ${cp['tp_price']:.2f}")
+    else:
+        lines.append("📍 *Position:* None")
+    return "\n".join(lines)
+
 
 
 def analyze_candle_structure(open_p, high_p, low_p, close_p):
@@ -385,6 +453,46 @@ def analyze_candle_structure(open_p, high_p, low_p, close_p):
         return "STRONG_BULL" if close_p >= open_p else "STRONG_BEAR", body_pct
 
     return "NORMAL", body_pct
+
+
+MAX_ENTRY_SLIPPAGE_PTS = 100.0   # skip a breakout entry if price is already this far past the trigger level
+
+
+def detect_setup(d, w, m):
+    """Returns (setup, reference_close, event_id).
+    reference_close = close of the candle that FORMED the setup (daily close for 2-Day Doji,
+    weekly close for weekly setups, monthly close for monthly setups).
+    event_id is tied to that same candle, so an event (and its zone / SL counters) lives until
+    the setup candle changes - not just until the next day."""
+    day1_diff = abs(float(d[-3][1]) - float(d[-3][4]))
+    day2_diff = abs(float(d[-2][1]) - float(d[-2][4]))
+    weekly_dist = abs(float(w[-2][1]) - float(w[-2][4]))
+    monthly_dist = abs(float(m[-2][1]) - float(m[-2][4]))
+
+    w_type, _ = analyze_candle_structure(float(w[-2][1]), float(w[-2][2]), float(w[-2][3]), float(w[-2][4]))
+    m_type, _ = analyze_candle_structure(float(m[-2][1]), float(m[-2][2]), float(m[-2][3]), float(m[-2][4]))
+
+    d_close, w_close, m_close = float(d[-2][4]), float(w[-2][4]), float(m[-2][4])
+
+    if day1_diff < 300.0 and day2_diff < 300.0:
+        return "2_DOJI", d_close, f"2D_{d[-3][0]}_{d[-2][0]}"
+    if weekly_dist <= 1200.0:
+        return "WEEKLY_DOJI", w_close, f"W_{w[-2][0]}"
+    if monthly_dist <= 2000.0:
+        return "MONTHLY_DOJI", m_close, f"M_{m[-2][0]}"
+    if w_type == "STRONG_BULL":
+        return "STRONG_BULL_WEEKLY", w_close, f"W_{w[-2][0]}"
+    if w_type == "STRONG_BEAR":
+        return "STRONG_BEAR_WEEKLY", w_close, f"W_{w[-2][0]}"
+    if m_type == "STRONG_BULL":
+        return "STRONG_BULL_MONTHLY", m_close, f"M_{m[-2][0]}"
+    if m_type == "STRONG_BEAR":
+        return "STRONG_BEAR_MONTHLY", m_close, f"M_{m[-2][0]}"
+    if m_type == "DICY_GREEN":
+        return "DICY_GREEN_MONTHLY", m_close, f"M_{m[-2][0]}"
+    if m_type == "DICY_RED":
+        return "DICY_RED_MONTHLY", m_close, f"M_{m[-2][0]}"
+    return None, None, "NO_SETUP"
 
 
 def reset_event_state():
@@ -435,29 +543,27 @@ def escalate_zone_after_sl():
             )
 
 
-def check_dicy_invalidation(m_klines, btc_price):
-    """Monthly Dicy 3000-point invalidation rule."""
-    global active_setup_type, m_invalid_alert_sent
+invalidated_event_id = None
 
-    if active_setup_type not in ("DICY_GREEN_MONTHLY", "DICY_RED_MONTHLY"):
+
+def check_dicy_invalidation(setup, event_id, m_klines, btc_price):
+    """Monthly Dicy 3000-point invalidation: the setup is cleared and blocked until a fresh HTF event."""
+    global m_invalid_alert_sent, invalidated_event_id
+
+    if setup not in ("DICY_GREEN_MONTHLY", "DICY_RED_MONTHLY") or event_id == invalidated_event_id:
         return
 
     monthly_open = float(m_klines[-2][1])
+    hit = None
+    if setup == "DICY_GREEN_MONTHLY" and btc_price >= monthly_open + DICY_INVALIDATION_PTS:
+        hit = ("Dicy Green", f"+{DICY_INVALIDATION_PTS:.0f} pts above")
+    elif setup == "DICY_RED_MONTHLY" and btc_price <= monthly_open - DICY_INVALIDATION_PTS:
+        hit = ("Dicy Red", f"-{DICY_INVALIDATION_PTS:.0f} pts below")
 
-    if active_setup_type == "DICY_GREEN_MONTHLY" and btc_price >= monthly_open + DICY_INVALIDATION_PTS:
-        if not m_invalid_alert_sent:
-            send_telegram_safe(
-                f"⚠️ *Dicy Green Trap INVALIDATED!*\nPrice moved +{DICY_INVALIDATION_PTS:.0f} pts above monthly open (${monthly_open:.2f}). Setup cleared."
-            )
-            m_invalid_alert_sent = True
-        reset_event_state()
-
-    elif active_setup_type == "DICY_RED_MONTHLY" and btc_price <= monthly_open - DICY_INVALIDATION_PTS:
-        if not m_invalid_alert_sent:
-            send_telegram_safe(
-                f"⚠️ *Dicy Red Trap INVALIDATED!*\nPrice moved -{DICY_INVALIDATION_PTS:.0f} pts below monthly open (${monthly_open:.2f}). Setup cleared."
-            )
-            m_invalid_alert_sent = True
+    if hit:
+        send_telegram_safe(f"⚠️ *{hit[0]} Trap INVALIDATED!*\nPrice moved {hit[1]} monthly open (${monthly_open:.2f}). Setup cleared until a fresh event.")
+        invalidated_event_id = event_id
+        m_invalid_alert_sent = True
         reset_event_state()
 
 
@@ -476,10 +582,11 @@ def run_bot():
         try:
             btc_price, candle_time, d_klines, w_klines, m_klines = fetch_btc_data()
             if btc_price is None or not d_klines or not w_klines or not m_klines:
+                data_watchdog()
                 time.sleep(10)
                 continue
 
-            current_event_id = f"{d_klines[-2][0]}_{w_klines[-2][0]}_{m_klines[-2][0]}"
+            current_detected_setup, setup_ref_price, current_event_id = detect_setup(d_klines, w_klines, m_klines)
 
             if not INITIALIZED:
                 print("🔄 System Initializing. Syncing HTF Event ID...")
@@ -495,6 +602,7 @@ def run_bot():
                 reset_event_state()
                 last_processed_event_id = current_event_id
 
+            status_info["price"] = btc_price
             event_high = btc_price if event_high is None else max(event_high, btc_price)
             event_low = btc_price if event_low is None else min(event_low, btc_price)
 
@@ -690,91 +798,87 @@ def run_bot():
 
             # --- 2. EVALUATE HTF SIGNALS & ENTRY TRIGGERS ---
             else:
-                day1_diff = abs(float(d_klines[-3][1]) - float(d_klines[-3][4]))
-                day2_diff = abs(float(d_klines[-2][1]) - float(d_klines[-2][4]))
-                weekly_dist = abs(float(w_klines[-2][1]) - float(w_klines[-2][4]))
-                monthly_dist = abs(float(m_klines[-2][1]) - float(m_klines[-2][4]))
-
-                w_type, _ = analyze_candle_structure(float(w_klines[-2][1]), float(w_klines[-2][2]), float(w_klines[-2][3]), float(w_klines[-2][4]))
-                m_type, _ = analyze_candle_structure(float(m_klines[-2][1]), float(m_klines[-2][2]), float(m_klines[-2][3]), float(m_klines[-2][4]))
-
-                # --- PRIORITY CHAIN (matches rules doc order, incl. Dicy at the bottom) ---
-                current_detected_setup = None
-                if day1_diff < 300.0 and day2_diff < 300.0:
-                    current_detected_setup = "2_DOJI"
-                elif weekly_dist <= 1200.0:
-                    current_detected_setup = "WEEKLY_DOJI"
-                elif monthly_dist <= 2000.0:
-                    current_detected_setup = "MONTHLY_DOJI"
-                elif w_type == "STRONG_BULL":
-                    current_detected_setup = "STRONG_BULL_WEEKLY"
-                elif w_type == "STRONG_BEAR":
-                    current_detected_setup = "STRONG_BEAR_WEEKLY"
-                elif m_type == "STRONG_BULL":
-                    current_detected_setup = "STRONG_BULL_MONTHLY"
-                elif m_type == "STRONG_BEAR":
-                    current_detected_setup = "STRONG_BEAR_MONTHLY"
-                elif m_type == "DICY_GREEN":
-                    current_detected_setup = "DICY_GREEN_MONTHLY"
-                elif m_type == "DICY_RED":
-                    current_detected_setup = "DICY_RED_MONTHLY"
-
                 if active_setup_type is not None and current_detected_setup != active_setup_type:
                     reset_event_state()
                     active_setup_type = current_detected_setup
 
                 # Check Dicy invalidation before evaluating entries
-                check_dicy_invalidation(m_klines, btc_price)
+                check_dicy_invalidation(current_detected_setup, current_event_id, m_klines, btc_price)
 
-                if not event_finished and base_total_trades < 9 and active_setup_type not in ("DICY_GREEN_MONTHLY", "DICY_RED_MONTHLY"):
+                _ref_status = zone1_ref_level if zone1_ref_level is not None else setup_ref_price
+                if base_current_zone == 1:
+                    _b, _s = compute_trigger_levels(current_detected_setup, _ref_status)
+                else:
+                    _b, _s = event_high, event_low
+                status_info.update({"setup": current_detected_setup, "ref": _ref_status,
+                                    "buy_lvl": _b, "sell_lvl": _s})
+
+                if not event_finished and base_total_trades < 9 and current_event_id != invalidated_event_id:
                     buy_trigger = False
                     sell_trigger = False
                     entry_reason = ""
-                    ref_price = float(d_klines[-2][4])
-
-                    if base_current_zone == 1 and zone1_ref_level is None:
-                        zone1_ref_level = ref_price
+                    if base_current_zone == 1 and zone1_ref_level is None and setup_ref_price is not None:
+                        zone1_ref_level = setup_ref_price          # lock the setup candle's close
+                    ref_price = zone1_ref_level if zone1_ref_level is not None else setup_ref_price
+                    trigger_level = None            # exact price level the breakout fires at = our entry price
+                    used_follow_through = False
 
                     # --- SINGLE-USE FOLLOW THROUGH LOCK ---
                     if last_tp_hit_price is not None and follow_through_direction is not None and not follow_through_consumed:
                         if follow_through_direction == "BUY" and btc_price >= (last_tp_hit_price + 200.0):
                             buy_trigger = True
+                            trigger_level = last_tp_hit_price + 200.0
+                            used_follow_through = True
                             entry_reason = f"Follow-Through BUY Breakout (+200 pts above Prev TP ${last_tp_hit_price:.2f})"
-                            follow_through_consumed = True
                         elif follow_through_direction == "SELL" and btc_price <= (last_tp_hit_price - 200.0):
                             sell_trigger = True
+                            trigger_level = last_tp_hit_price - 200.0
+                            used_follow_through = True
                             entry_reason = f"Follow-Through SELL Breakout (-200 pts below Prev TP ${last_tp_hit_price:.2f})"
-                            follow_through_consumed = True
 
-                    # STANDARD ENTRY
+                    # STANDARD ENTRY  (entry price = ref close +/- buffer, locked for all 3 Zone-1 trades)
                     if not buy_trigger and not sell_trigger:
-                        if base_current_zone == 1:
+                        if base_current_zone == 1 and ref_price is not None:
+                            buf = None
+                            allow_buy = allow_sell = True
                             if current_detected_setup == "2_DOJI":
-                                if btc_price >= ref_price + 200:
-                                    buy_trigger = True; entry_reason = "Zone 1: 2-Day Doji Breakout"
-                                elif btc_price <= ref_price - 200:
-                                    sell_trigger = True; entry_reason = "Zone 1: 2-Day Doji Breakout"
-
+                                buf = 200.0
                             elif current_detected_setup in ("WEEKLY_DOJI", "MONTHLY_DOJI"):
-                                # "Baaki setups: Locked Ref +/- 500 pts" -- consolidation breaks either way
-                                if btc_price >= ref_price + 500:
-                                    buy_trigger = True; entry_reason = f"Zone 1: {current_detected_setup.replace('_', ' ').title()} Breakout"
-                                elif btc_price <= ref_price - 500:
-                                    sell_trigger = True; entry_reason = f"Zone 1: {current_detected_setup.replace('_', ' ').title()} Breakout"
-
+                                buf = 500.0
                             elif current_detected_setup and "STRONG_BULL" in current_detected_setup:
-                                if btc_price >= ref_price + 500:
-                                    buy_trigger = True; entry_reason = "Zone 1: Strong Bullish Breakout"
-
+                                buf = 500.0; allow_sell = False
                             elif current_detected_setup and "STRONG_BEAR" in current_detected_setup:
-                                if btc_price <= ref_price - 500:
-                                    sell_trigger = True; entry_reason = "Zone 1: Strong Bearish Breakout"
+                                buf = 500.0; allow_buy = False
+                            elif current_detected_setup == "DICY_GREEN_MONTHLY":
+                                buf = 500.0; allow_buy = False     # bull trap -> SELL below monthly close - 500
+                            elif current_detected_setup == "DICY_RED_MONTHLY":
+                                buf = 500.0; allow_sell = False    # bear trap -> BUY above monthly close + 500
+
+                            if buf is not None:
+                                label = current_detected_setup.replace('_', ' ').title()
+                                if allow_buy and btc_price >= ref_price + buf:
+                                    buy_trigger = True; trigger_level = ref_price + buf
+                                    entry_reason = f"Zone 1: {label} Breakout (+{buf:.0f} above ref ${ref_price:.2f})"
+                                elif allow_sell and btc_price <= ref_price - buf:
+                                    sell_trigger = True; trigger_level = ref_price - buf
+                                    entry_reason = f"Zone 1: {label} Breakout (-{buf:.0f} below ref ${ref_price:.2f})"
 
                         elif base_current_zone in [2, 3]:
                             if event_high is not None and btc_price >= event_high:
-                                buy_trigger = True; entry_reason = f"Base Zone {base_current_zone}: Event High Breakout"
+                                buy_trigger = True; trigger_level = btc_price
+                                entry_reason = f"Base Zone {base_current_zone}: Event High Breakout"
                             elif event_low is not None and btc_price <= event_low:
-                                sell_trigger = True; entry_reason = f"Base Zone {base_current_zone}: Event Low Breakout"
+                                sell_trigger = True; trigger_level = btc_price
+                                entry_reason = f"Base Zone {base_current_zone}: Event Low Breakout"
+
+                    # Late-entry guard: if price is already far past the trigger level (e.g. right after a
+                    # redeploy/restart, or a gap), skip instead of entering a stale breakout.
+                    if (buy_trigger or sell_trigger) and trigger_level is not None \
+                            and abs(btc_price - trigger_level) > MAX_ENTRY_SLIPPAGE_PTS:
+                        print(f"[SKIP] Price {btc_price:.2f} is >{MAX_ENTRY_SLIPPAGE_PTS:.0f} pts past trigger {trigger_level:.2f}; entry skipped.")
+                        buy_trigger = False
+                        sell_trigger = False
+                        used_follow_through = False
 
                     is_same_candle = (candle_time == last_trade_candle_time)
                     is_same_level = (last_trade_price is not None and abs(btc_price - last_trade_price) < 50.0)
@@ -784,7 +888,11 @@ def run_bot():
                             continue
 
                         side = "BUY" if buy_trigger else "SELL"
-                        entry_p = zone1_ref_level if (base_current_zone == 1 and zone1_ref_level is not None) else btc_price
+                        # Entry = the breakout trigger level itself (e.g. weekly close 78,000 + 500 = 78,500).
+                        # SL = entry -/+ 200, TP = entry +/- 2000. A live MARKET order may fill a few points off.
+                        entry_p = trigger_level if trigger_level is not None else btc_price
+                        if used_follow_through:
+                            follow_through_consumed = True
                         sl_p = entry_p + 200.0 if side == "SELL" else entry_p - 200.0
                         tp_p = entry_p - 2000.0 if side == "SELL" else entry_p + 2000.0
 
