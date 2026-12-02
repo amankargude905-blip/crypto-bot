@@ -282,6 +282,7 @@ def check_telegram_updates():
 
     offset = None
     last_err_report = 0.0
+    first_err_at = None
     print("[TELEGRAM] Command listener started.")
 
     while True:
@@ -292,6 +293,7 @@ def check_telegram_updates():
 
             res = requests.get(f"{base}/getUpdates", params=params, timeout=20)
             if res.status_code == 200:
+                first_err_at = None
                 for result in res.json().get("result", []):
                     offset = result["update_id"] + 1
                     message = result.get("message") or result.get("edited_message") or {}
@@ -315,9 +317,13 @@ def check_telegram_updates():
                         )
             else:
                 print(f"[TELEGRAM ERROR] getUpdates HTTP {res.status_code}: {res.text[:200]}")
-                if time.time() - last_err_report > 1800:
+                if first_err_at is None:
+                    first_err_at = time.time()
+                # During a redeploy the old instance overlaps for a minute or two (409) - only alert if it persists.
+                if time.time() - first_err_at > 180 and time.time() - last_err_report > 1800:
                     last_err_report = time.time()
-                    send_telegram_safe(f"🚨 Command listener error: HTTP {res.status_code} - {res.text[:150]}")
+                    send_telegram_safe(f"🚨 Command listener error (lasting 3+ min): HTTP {res.status_code} - {res.text[:150]}. "
+                                       "Is another copy of this bot running (laptop, old Render service)?")
                 time.sleep(15)
         except Exception as e:
             print(f"[TELEGRAM ERROR] Listener exception: {e}")
@@ -470,10 +476,18 @@ def compute_trigger_levels(setup, ref):
         return ref + 500, None
     if setup and "STRONG_BEAR" in setup:
         return None, ref - 500
-    if setup == "DICY_GREEN_MONTHLY":
-        return None, ref - 500
-    if setup == "DICY_RED_MONTHLY":
+    if setup in ("WEAK_HIGH_WEEKLY", "WEAK_HIGH_MONTHLY"):
         return ref + 500, None
+    if setup in ("WEAK_LOW_WEEKLY", "WEAK_LOW_MONTHLY"):
+        return None, ref - 500
+    if setup == "DICY_GREEN_WEEKLY":
+        return None, ref - 500
+    if setup == "DICY_RED_WEEKLY":
+        return ref + 500, None
+    if setup == "DICY_GREEN_MONTHLY":
+        return None, ref - 1000
+    if setup == "DICY_RED_MONTHLY":
+        return ref + 1000, None
     return None, None
 
 
@@ -502,25 +516,27 @@ def build_status_message():
 
 
 def analyze_candle_structure(open_p, high_p, low_p, close_p):
+    """Every weekly/monthly candle is exactly one of: DOJI (decided by body points in detect_setup),
+    STRONG (body >= 80% of range), WEAK_RETEST (a wick > 50% of range), otherwise DICY (green / red)."""
     total_range = high_p - low_p
     if total_range == 0:
         return "NORMAL", 0.0
 
     body = abs(close_p - open_p)
     body_pct = (body / total_range) * 100
-
     upper_wick_pct = ((high_p - max(open_p, close_p)) / total_range) * 100
     lower_wick_pct = ((min(open_p, close_p) - low_p) / total_range) * 100
 
-    if upper_wick_pct >= 30.0 and close_p > open_p:
-        return "DICY_GREEN", upper_wick_pct
-    elif lower_wick_pct >= 30.0 and close_p < open_p:
-        return "DICY_RED", lower_wick_pct
-    elif body_pct <= 20.0 and upper_wick_pct >= 25.0 and lower_wick_pct >= 25.0:
-        return "DOJI", body_pct
-    elif body_pct >= 80.0:
-        return "STRONG_BULL" if close_p >= open_p else "STRONG_BEAR", body_pct
-
+    if body_pct >= 80.0:
+        return ("STRONG_BULL" if close_p >= open_p else "STRONG_BEAR"), body_pct
+    if upper_wick_pct > 50.0:
+        return "WEAK_HIGH", upper_wick_pct      # rejected from the high -> price tends to retest that high
+    if lower_wick_pct > 50.0:
+        return "WEAK_LOW", lower_wick_pct       # rejected from the low  -> price tends to retest that low
+    if close_p > open_p:
+        return "DICY_GREEN", body_pct
+    if close_p < open_p:
+        return "DICY_RED", body_pct
     return "NORMAL", body_pct
 
 
@@ -557,6 +573,18 @@ def detect_setup(d, w, m):
         return "STRONG_BULL_MONTHLY", m_close, f"M_{m[-2][0]}"
     if m_type == "STRONG_BEAR":
         return "STRONG_BEAR_MONTHLY", m_close, f"M_{m[-2][0]}"
+    if w_type == "WEAK_HIGH":
+        return "WEAK_HIGH_WEEKLY", w_close, f"W_{w[-2][0]}"
+    if w_type == "WEAK_LOW":
+        return "WEAK_LOW_WEEKLY", w_close, f"W_{w[-2][0]}"
+    if w_type == "DICY_GREEN":
+        return "DICY_GREEN_WEEKLY", w_close, f"W_{w[-2][0]}"
+    if w_type == "DICY_RED":
+        return "DICY_RED_WEEKLY", w_close, f"W_{w[-2][0]}"
+    if m_type == "WEAK_HIGH":
+        return "WEAK_HIGH_MONTHLY", m_close, f"M_{m[-2][0]}"
+    if m_type == "WEAK_LOW":
+        return "WEAK_LOW_MONTHLY", m_close, f"M_{m[-2][0]}"
     if m_type == "DICY_GREEN":
         return "DICY_GREEN_MONTHLY", m_close, f"M_{m[-2][0]}"
     if m_type == "DICY_RED":
@@ -603,7 +631,7 @@ def build_candles_message():
         "WEEKLY (last closed week)",
         _candle_line("Week", w[-2]),
         f"  Weekly Doji (body <= 1200): {wb:.0f} -> {ok(wb <= 1200)}",
-        f"  Candle type: {w_type}  (Strong = body >= 80%, Dicy = wick >= 30%)",
+        f"  Candle type: {w_type}  (Strong: body>=80% | Weak High/Low: wick >50% | else Dicy)",
         "",
         "MONTHLY (last closed month)",
         _candle_line("Month", m[-2]),
@@ -977,10 +1005,18 @@ def run_bot():
                                 buf = 500.0; allow_sell = False
                             elif current_detected_setup and "STRONG_BEAR" in current_detected_setup:
                                 buf = 500.0; allow_buy = False
+                            elif current_detected_setup in ("WEAK_HIGH_WEEKLY", "WEAK_HIGH_MONTHLY"):
+                                buf = 500.0; allow_sell = False    # weak high -> BUY above candle close + 500
+                            elif current_detected_setup in ("WEAK_LOW_WEEKLY", "WEAK_LOW_MONTHLY"):
+                                buf = 500.0; allow_buy = False     # weak low  -> SELL below candle close - 500
+                            elif current_detected_setup == "DICY_GREEN_WEEKLY":
+                                buf = 500.0; allow_buy = False     # SELL below weekly close - 500
+                            elif current_detected_setup == "DICY_RED_WEEKLY":
+                                buf = 500.0; allow_sell = False    # BUY above weekly close + 500
                             elif current_detected_setup == "DICY_GREEN_MONTHLY":
-                                buf = 500.0; allow_buy = False     # bull trap -> SELL below monthly close - 500
+                                buf = 1000.0; allow_buy = False    # SELL below monthly close - 1000
                             elif current_detected_setup == "DICY_RED_MONTHLY":
-                                buf = 500.0; allow_sell = False    # bear trap -> BUY above monthly close + 500
+                                buf = 1000.0; allow_sell = False   # BUY above monthly close + 1000
 
                             if buf is not None:
                                 label = current_detected_setup.replace('_', ' ').title()
