@@ -301,6 +301,8 @@ def check_telegram_updates():
 
                     if cmd == "/status":
                         send_telegram_safe(build_status_message())
+                    elif cmd == "/candles":
+                        send_telegram_safe(build_candles_message())
                     elif cmd == "/start":
                         pos_info = current_position['side'] if current_position else 'None'
                         send_telegram_safe(
@@ -560,6 +562,65 @@ def detect_setup(d, w, m):
     if m_type == "DICY_RED":
         return "DICY_RED_MONTHLY", m_close, f"M_{m[-2][0]}"
     return None, None, "NO_SETUP"
+
+
+def _candle_line(label, k):
+    o, h, l, c = float(k[1]), float(k[2]), float(k[3]), float(k[4])
+    rng = h - l
+    body = abs(c - o)
+    body_pct = (body / rng * 100) if rng else 0.0
+    up_pct = ((h - max(o, c)) / rng * 100) if rng else 0.0
+    lo_pct = ((min(o, c) - l) / rng * 100) if rng else 0.0
+    color = "green" if c > o else ("red" if c < o else "flat")
+    ts = time.strftime("%d %b %Y", time.gmtime(int(k[0]) / 1000))
+    return (f"{label} [{ts}] {color}\n"
+            f"  O {o:.0f}  H {h:.0f}  L {l:.0f}  C {c:.0f}\n"
+            f"  body {body:.0f} pts = {body_pct:.0f}% of range | up-wick {up_pct:.0f}% | low-wick {lo_pct:.0f}%")
+
+
+def build_candles_message():
+    d, w, m = _htf_cache["d"], _htf_cache["w"], _htf_cache["m"]
+    if not d or not w or not m:
+        return "Candle data not loaded yet - try again in a minute."
+
+    d1 = abs(float(d[-3][1]) - float(d[-3][4]))
+    d2 = abs(float(d[-2][1]) - float(d[-2][4]))
+    wb = abs(float(w[-2][1]) - float(w[-2][4]))
+    mb = abs(float(m[-2][1]) - float(m[-2][4]))
+    w_type, _ = analyze_candle_structure(float(w[-2][1]), float(w[-2][2]), float(w[-2][3]), float(w[-2][4]))
+    m_type, _ = analyze_candle_structure(float(m[-2][1]), float(m[-2][2]), float(m[-2][3]), float(m[-2][4]))
+    setup, ref, _eid = detect_setup(d, w, m)
+
+    def ok(cond):
+        return "YES" if cond else "no"
+
+    lines = [
+        "DAILY (last 2 closed days)",
+        _candle_line("Day-1", d[-3]),
+        _candle_line("Day-2", d[-2]),
+        f"  2-Day Doji (both bodies < 300): day1 {d1:.0f}, day2 {d2:.0f} -> {ok(d1 < 300 and d2 < 300)}",
+        "",
+        "WEEKLY (last closed week)",
+        _candle_line("Week", w[-2]),
+        f"  Weekly Doji (body <= 1200): {wb:.0f} -> {ok(wb <= 1200)}",
+        f"  Candle type: {w_type}  (Strong = body >= 80%, Dicy = wick >= 30%)",
+        "",
+        "MONTHLY (last closed month)",
+        _candle_line("Month", m[-2]),
+        f"  Monthly Doji (body <= 2000): {mb:.0f} -> {ok(mb <= 2000)}",
+        f"  Candle type: {m_type}",
+        "",
+        f"FINAL SETUP: {setup or 'None'}",
+    ]
+    if setup:
+        lines.append(f"Reference close: {ref:.2f}")
+        b, sl_ = compute_trigger_levels(setup, ref)
+        if b is not None:
+            lines.append(f"BUY above {b:.2f}")
+        if sl_ is not None:
+            lines.append(f"SELL below {sl_:.2f}")
+    lines.append(f"Data source: {data_feed['source'] or 'none yet'}")
+    return "```\n" + "\n".join(lines) + "\n```"
 
 
 def reset_event_state():
