@@ -238,6 +238,15 @@ follow_through_consumed = False
 event_high = None
 event_low = None
 
+# ZONE 2/3 LOCK TRACKING
+# zone_high / zone_low = running extremes of price since the CURRENT zone started.
+# When a zone uses up its 3 SL, the extreme in the trade direction is frozen as zone_lock_level
+# and becomes the entry (breakout) level of the next zone. Direction never flips (zone_dir).
+zone_high = None
+zone_low = None
+zone_dir = None
+zone_lock_level = None
+
 last_processed_event_id = None
 last_trade_candle_time = None
 last_trade_price = None
@@ -506,6 +515,9 @@ def build_status_message():
     if price and sl_ is not None:
         lines.append(f"🔴 *Sell below:* ${sl_:.2f} ({sl_ - price:+.0f} pts away)")
     lines.append(f"🧭 *Zone:* {base_current_zone} | *SL in zone:* {base_zone_sl_count}/{MAX_SL_PER_ZONE} | *Finished:* {event_finished}")
+    if zone_lock_level is not None and base_current_zone > 1:
+        lines.append(f"🔒 *Zone {base_current_zone} lock:* {zone_dir} {'above' if zone_dir == 'BUY' else 'below'} ${zone_lock_level:.2f}")
+    lines.append(f"💾 *State saved in:* {state_store['backend']}")
     if current_position:
         cp = current_position
         lines.append(f"📍 *Position:* {cp['side']} @ ${cp['entry_price']:.2f} | SL ${cp['sl_price']:.2f} | TP ${cp['tp_price']:.2f}")
@@ -655,8 +667,9 @@ def reset_event_state():
     global base_current_zone, base_zone_sl_count, base_total_trades
     global pyramid_current_zone, pyramid_zone_sl_count, pyramid_total_trades
     global active_setup_type, event_high, event_low, last_tp_hit_price, follow_through_direction, zone1_ref_level, follow_through_consumed
-    global event_finished, m_invalid_alert_sent
+    global event_finished, m_invalid_alert_sent, zone_high, zone_low, zone_dir, zone_lock_level
 
+    zone_high = zone_low = zone_dir = zone_lock_level = None
     base_current_zone = 1
     base_zone_sl_count = 0
     base_total_trades = 0
@@ -677,18 +690,26 @@ def reset_event_state():
     m_invalid_alert_sent = False
 
 
-def escalate_zone_after_sl():
+def escalate_zone_after_sl(side):
     """Called right after a BASE trade SL is registered.
-    Implements the 3-Zone Execution Engine (3 SL per zone, max 9 total)."""
+    3-Zone Execution Engine: 3 SL per zone, max 9 total. When a zone is used up, the highest price
+    (BUY) / lowest price (SELL) seen since that zone started is frozen as the next zone's entry level."""
     global base_current_zone, base_zone_sl_count, event_finished
+    global zone_high, zone_low, zone_dir, zone_lock_level
 
     if base_zone_sl_count >= MAX_SL_PER_ZONE:
         if base_current_zone < MAX_ZONE:
+            zone_dir = side                                   # direction never changes between zones
+            zone_lock_level = zone_high if side == "BUY" else zone_low
             base_current_zone += 1
             base_zone_sl_count = 0
+            zone_high = zone_low = None                       # start tracking the new zone from scratch
+            word = "above" if side == "BUY" else "below"
+            lvl = f"{zone_lock_level:.2f}" if zone_lock_level is not None else "n/a"
             send_telegram_safe(
                 f"🧭 *ZONE SHIFT!* Moving to Zone {base_current_zone}\n"
-                f"Trading will now trigger on Event High/Low breakout."
+                f"Direction: *{side} only*\n"
+                f"🔒 Locked entry level: {side} {word} ${lvl}"
             )
         else:
             # Zone 3 also used up its 3 SLs -> total 9 SL reached
@@ -723,6 +744,96 @@ def check_dicy_invalidation(setup, event_id, m_klines, btc_price):
         reset_event_state()
 
 
+# ---------------------------------------------------------------------------
+# STATE PERSISTENCE - zone / SL counters, locked levels and open positions survive restarts.
+# Render's free disk is wiped on every redeploy/spin-down, so the primary store is Upstash Redis
+# (free tier, plain HTTPS). Without UPSTASH_* env vars it falls back to a local file, which only
+# survives a process crash - NOT a Render redeploy.
+# ---------------------------------------------------------------------------
+UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+STATE_FILE = os.environ.get("STATE_FILE", "/tmp/bot_state.json")
+STATE_KEY = "btc_bot_state"
+PERSIST_FIELDS = [
+    "current_position", "pyramid_position", "base_zone_sl_count", "base_current_zone", "base_total_trades",
+    "pyramid_zone_sl_count", "pyramid_current_zone", "pyramid_total_trades", "pyramid_done_for_trade",
+    "active_setup_type", "event_finished", "m_invalid_alert_sent", "zone1_ref_level",
+    "last_tp_hit_price", "follow_through_direction", "follow_through_consumed",
+    "zone_high", "zone_low", "zone_dir", "zone_lock_level",
+    "last_processed_event_id", "last_trade_candle_time", "last_trade_price", "invalidated_event_id",
+]
+state_store = {"backend": "local file only (lost on redeploy)", "last_blob": None, "last_err": "", "err_at": 0.0}
+
+
+def _upstash(cmd):
+    r = requests.post(UPSTASH_URL, headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}, json=cmd, timeout=6)
+    if r.status_code != 200:
+        raise RuntimeError(f"Upstash HTTP {r.status_code}: {r.text[:100]}")
+    return r.json().get("result")
+
+
+def save_state_if_changed():
+    """Called every loop; only writes when something actually changed."""
+    blob = json.dumps({k: globals().get(k) for k in PERSIST_FIELDS}, sort_keys=True)
+    if blob == state_store["last_blob"]:
+        return
+    remote_ok = True
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        try:
+            _upstash(["SET", STATE_KEY, blob])
+            state_store["backend"] = "Upstash Redis (survives redeploys)"
+        except Exception as e:
+            remote_ok = False
+            state_store["last_err"] = str(e)
+            if time.time() - state_store["err_at"] > 600:
+                state_store["err_at"] = time.time()
+                print(f"[STATE ERROR] could not save to Upstash: {e}")
+                send_telegram_safe(f"⚠️ State could not be saved to Upstash: {e}")
+    try:
+        with open(STATE_FILE, "w") as f:
+            f.write(blob)
+    except Exception:
+        pass
+    if remote_ok:
+        state_store["last_blob"] = blob
+
+
+def load_state():
+    """Restore state at startup (Upstash first, then local file)."""
+    blob = None
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        try:
+            blob = _upstash(["GET", STATE_KEY])
+            state_store["backend"] = "Upstash Redis (survives redeploys)"
+        except Exception as e:
+            print(f"[STATE ERROR] could not read Upstash: {e}")
+            send_telegram_safe(f"⚠️ Could not read saved state from Upstash: {e}")
+    if blob is None:
+        try:
+            with open(STATE_FILE) as f:
+                blob = f.read()
+        except Exception:
+            blob = None
+    if not blob:
+        print("[STATE] No saved state found - starting fresh.")
+        return False
+    try:
+        data = json.loads(blob)
+        for k in PERSIST_FIELDS:
+            if k in data:
+                globals()[k] = data[k]
+        state_store["last_blob"] = blob
+        pos = current_position["side"] if current_position else "None"
+        print(f"[STATE] Restored: zone {base_current_zone}, SL {base_zone_sl_count}/3, position {pos}")
+        send_telegram_safe(f"♻️ State restored: Zone {base_current_zone} | SL in zone {base_zone_sl_count}/3 | Position: {pos}"
+                           + (f" | Locked {zone_dir} level: {zone_lock_level:.2f}" if zone_lock_level else ""))
+        return True
+    except Exception as e:
+        print(f"[STATE ERROR] saved state unreadable: {e}")
+        return False
+
+
+
 def run_bot():
     global current_position, pyramid_position, ACCOUNT_BALANCE
     global base_zone_sl_count, base_current_zone, base_total_trades
@@ -730,6 +841,7 @@ def run_bot():
     global event_high, event_low, event_finished, INITIALIZED, m_invalid_alert_sent
     global last_processed_event_id, last_trade_candle_time, last_trade_price, active_setup_type
     global last_tp_hit_price, follow_through_direction, zone1_ref_level, follow_through_consumed
+    global zone_high, zone_low, zone_dir, zone_lock_level
 
     print("🚀 Aman's Real Trading Master Bot Active...")
     send_telegram_safe(f"🚀 *Master Trading Bot Active on Render!*\n🧪 *Mode:* {MODE_TAG}")
@@ -746,7 +858,8 @@ def run_bot():
 
             if not INITIALIZED:
                 print("🔄 System Initializing. Syncing HTF Event ID...")
-                last_processed_event_id = current_event_id
+                if last_processed_event_id is None:
+                    last_processed_event_id = current_event_id
                 INITIALIZED = True
                 time.sleep(10)
                 continue
@@ -761,6 +874,8 @@ def run_bot():
             status_info["price"] = btc_price
             event_high = btc_price if event_high is None else max(event_high, btc_price)
             event_low = btc_price if event_low is None else min(event_low, btc_price)
+            zone_high = btc_price if zone_high is None else max(zone_high, btc_price)
+            zone_low = btc_price if zone_low is None else min(zone_low, btc_price)
 
             # --- 1. ACTIVE POSITION MANAGEMENT & PYRAMIDING ---
             if current_position is not None:
@@ -862,6 +977,7 @@ def run_bot():
 
                         # Target hit -> full counter reset (per Follow-Through rule)
                         base_current_zone = 1
+                        zone_high = zone_low = zone_dir = zone_lock_level = None
                         base_zone_sl_count = 0
                         base_total_trades = 0
 
@@ -888,7 +1004,7 @@ def run_bot():
                         pyramid_done_for_trade = False
 
                         send_telegram_safe(f"❌ *STOP LOSS HIT (BUY)!*\nTotal Loss: -${total_loss:.2f}")
-                        escalate_zone_after_sl()
+                        escalate_zone_after_sl('BUY')
                         time.sleep(2)
 
                 elif side == 'SELL':
@@ -923,6 +1039,7 @@ def run_bot():
 
                         # Target hit -> full counter reset (per Follow-Through rule)
                         base_current_zone = 1
+                        zone_high = zone_low = zone_dir = zone_lock_level = None
                         base_zone_sl_count = 0
                         base_total_trades = 0
 
@@ -949,7 +1066,7 @@ def run_bot():
                         pyramid_done_for_trade = False
 
                         send_telegram_safe(f"❌ *STOP LOSS HIT (SELL)!*\nTotal Loss: -${total_loss:.2f}")
-                        escalate_zone_after_sl()
+                        escalate_zone_after_sl('SELL')
                         time.sleep(2)
 
             # --- 2. EVALUATE HTF SIGNALS & ENTRY TRIGGERS ---
@@ -965,7 +1082,8 @@ def run_bot():
                 if base_current_zone == 1:
                     _b, _s = compute_trigger_levels(current_detected_setup, _ref_status)
                 else:
-                    _b, _s = event_high, event_low
+                    _b = zone_lock_level if zone_dir == "BUY" else None
+                    _s = zone_lock_level if zone_dir == "SELL" else None
                 status_info.update({"setup": current_detected_setup, "ref": _ref_status,
                                     "buy_lvl": _b, "sell_lvl": _s})
 
@@ -1027,13 +1145,14 @@ def run_bot():
                                     sell_trigger = True; trigger_level = ref_price - buf
                                     entry_reason = f"Zone 1: {label} Breakout (-{buf:.0f} below ref ${ref_price:.2f})"
 
-                        elif base_current_zone in [2, 3]:
-                            if event_high is not None and btc_price >= event_high:
-                                buy_trigger = True; trigger_level = btc_price
-                                entry_reason = f"Base Zone {base_current_zone}: Event High Breakout"
-                            elif event_low is not None and btc_price <= event_low:
-                                sell_trigger = True; trigger_level = btc_price
-                                entry_reason = f"Base Zone {base_current_zone}: Event Low Breakout"
+                        elif base_current_zone in [2, 3] and zone_dir is not None and zone_lock_level is not None:
+                            # Locked-level breakout, SAME direction as the setup (BUY-only or SELL-only)
+                            if zone_dir == "BUY" and btc_price >= zone_lock_level:
+                                buy_trigger = True; trigger_level = zone_lock_level
+                                entry_reason = f"Zone {base_current_zone}: BUY above locked high ${zone_lock_level:.2f}"
+                            elif zone_dir == "SELL" and btc_price <= zone_lock_level:
+                                sell_trigger = True; trigger_level = zone_lock_level
+                                entry_reason = f"Zone {base_current_zone}: SELL below locked low ${zone_lock_level:.2f}"
 
                     # Late-entry guard: if price is already far past the trigger level (e.g. right after a
                     # redeploy/restart, or a gap), skip instead of entering a stale breakout.
@@ -1103,6 +1222,7 @@ def run_bot():
                         send_telegram_safe(msg)
                         time.sleep(2)
 
+            save_state_if_changed()
             print(f"[{datetime.now().strftime('%H:%M:%S')}] Price: ${btc_price:.2f} | Pos: {current_position['side'] if current_position else 'None'} | Zone: {base_current_zone} | Finished: {event_finished}")
             time.sleep(10)
 
@@ -1114,4 +1234,5 @@ def run_bot():
 if __name__ == "__main__":
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=check_telegram_updates, daemon=True).start()
+    load_state()
     run_bot()
